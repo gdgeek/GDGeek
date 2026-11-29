@@ -2,6 +2,7 @@
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
 using UnityEngine;
 using UnityEngine.Networking;
 
@@ -12,7 +13,7 @@ namespace GDGeek.FileDownload
     public class FileManager : GDGeek.Singleton<FileManager> {
 
       
-        private Dictionary<string, DataDownload<Stream, string>> downloads_ = new Dictionary<string, DataDownload<Stream, string>>();
+        private Dictionary<string, DataDownload<Stream, bool>> downloads_ = new Dictionary<string, DataDownload<Stream, bool>>();
         //private HashTable
       
           
@@ -32,8 +33,10 @@ namespace GDGeek.FileDownload
                 if (fd.Value.queue.Count != 0 && !fd.Value.busy)
                 {
                     fd.Value.busy = true;
-                    DataDownload<Stream, string>.TaskPack pack = fd.Value.queue.Dequeue();
-                    DataTask<Stream>  task =  loadImpl(pack.data, pack.cache);
+                    DataDownload<Stream, bool>.TaskPack pack = fd.Value.queue.Dequeue();
+                    DataTask<Stream> task = pack.context
+                        ? new ThreadingTask<Stream>(() => ReadVerified(pack.data, pack.cache))
+                        : loadImpl(pack.data, pack.cache);
                     task.then(stream=>pack.task.resolve(stream)).error(e=> pack.task.reject(e));
                   
                     
@@ -46,13 +49,16 @@ namespace GDGeek.FileDownload
             }
          
         }
-        public DataTask<Stream> load(FileData data, bool cache = true) {
+        public DataTask<Stream> load(FileData data, bool cache = true)
+            => load(data, cache, verifyDownload: false);
 
+        public DataTask<Stream> load(FileData data, bool cache, bool verifyDownload)
+        {
             DataTask<Stream> task = new DataTask<Stream>();
             TaskManager.PushFront(task, delegate
             {
-                DataDownload<Stream, string> download = this.getDownload(data);
-                download.queue.Enqueue(new DataDownload<Stream,string>.TaskPack(task, data, cache));
+                DataDownload<Stream, bool> download = this.getDownload(data);
+                download.queue.Enqueue(new DataDownload<Stream, bool>.TaskPack(task, data, cache, verifyDownload));
             });
             task.then(stream =>
             {
@@ -61,20 +67,57 @@ namespace GDGeek.FileDownload
             return task;
         }
 
-        private DataDownload<Stream, string> getDownload(FileData data)
+        private DataDownload<Stream, bool> getDownload(FileData data)
             => getDownload(data.key);
 
-        private DataDownload<Stream, string> getDownload(string fileName)
+        private DataDownload<Stream, bool> getDownload(string fileName)
         {
             if (downloads_.ContainsKey(fileName))
             {
                 return downloads_[fileName];
             }
             else {
-                DataDownload<Stream,string> download = new DataDownload<Stream, string>();
+                DataDownload<Stream, bool> download = new DataDownload<Stream, bool>();
                 downloads_[fileName] = download;
                 return download;
             }
+        }
+
+        private async System.Threading.Tasks.Task<Stream> ReadVerified(FileData file, bool cache)
+        {
+            LocalFile localFile = LocalFile.Instance;
+            if (cache)
+            {
+                Stream cached = await System.Threading.Tasks.Task.Run(() => localFile.readVerified(file.key, file.md5));
+                if (cached != null)
+                    return cached;
+            }
+            else
+            {
+                cacheDelete(file);
+            }
+
+            using var request = UnityWebRequest.Get(file.cdn);
+            request.timeout = 300;
+            UnityWebRequestAsyncOperation operation = request.SendWebRequest();
+            while (!operation.isDone)
+                await System.Threading.Tasks.Task.Yield();
+
+            if (request.result != UnityWebRequest.Result.Success)
+                throw new IOException(request.error ?? "File download failed.");
+
+            byte[] bytes = request.downloadHandler?.data;
+            if (bytes == null)
+                throw new IOException("File download did not return any data.");
+
+            using var md5 = MD5.Create();
+            string actual = BitConverter.ToString(md5.ComputeHash(bytes)).Replace("-", "");
+            if (!string.Equals(actual, file.md5, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("File download checksum does not match.");
+
+            if (cache)
+                localFile.write(Path.GetFileName(file.key), bytes);
+            return new MemoryStream(bytes, writable: false);
         }
 
         private DataTask<Stream> loadImpl(FileData data, bool cache)

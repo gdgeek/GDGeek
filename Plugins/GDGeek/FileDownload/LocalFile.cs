@@ -116,6 +116,47 @@ namespace GDGeek.FileDownload
         }
 
 
+        internal FileStream readVerified(string fileName, string expectedMd5)
+        {
+            if (_usingLocalFile)
+            {
+                FileStream bundled = OpenVerified(getStreamingAssetsPath(fileName), expectedMd5);
+                if (bundled != null)
+                    return bundled;
+            }
+            return OpenVerified(getPersistentDataPath(fileName), expectedMd5);
+        }
+
+        private static FileStream OpenVerified(string path, string expectedMd5)
+        {
+            if (!File.Exists(path))
+                return null;
+
+            FileStream stream = null;
+            bool verified = false;
+            try
+            {
+                stream = File.OpenRead(path);
+                using var md5 = MD5.Create();
+                string actual = FormatMD5(md5.ComputeHash(stream));
+                if (!string.Equals(actual, expectedMd5, StringComparison.OrdinalIgnoreCase))
+                    return null;
+
+                stream.Position = 0;
+                verified = true;
+                return stream;
+            }
+            catch (IOException)
+            {
+                return null;
+            }
+            finally
+            {
+                if (!verified)
+                    stream?.Dispose();
+            }
+        }
+
         public void delete(string fileName)
         {
             if (existsPersistentData(fileName))
