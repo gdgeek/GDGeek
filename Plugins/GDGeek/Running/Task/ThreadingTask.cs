@@ -27,129 +27,75 @@ THE SOFTWARE.
 -----------------------------------------------------------------------------
 */
 
-using System.Collections;
-using System.Collections.Generic;
-using UnityEngine;
 using System;
+using System.Threading;
 using System.Threading.Tasks;
-using GDGeek.FileDownload;
-
+using UnityEngine;
+using BclTask = System.Threading.Tasks.Task;
 
 namespace GDGeek
 {
-	public class ThreadingTask : DataTask
-	{
+    public class ThreadingTask : DataTask
+    {
+        private BclTask threading;
 
-		private Func<System.Threading.Tasks.Task> creater { get; }
-		private System.Threading.Tasks.Task threading { get; set; }
+        public ThreadingTask(Func<BclTask> taskCreator)
+        {
+            if (taskCreator == null) throw new ArgumentNullException(nameof(taskCreator));
+            init = () => threading = taskCreator();
+            update = _ =>
+            {
+                if (TryTakeCompleted(ref threading, out var completed))
+                    Notify(completed, this, resolve);
+            };
+        }
 
+        // Detach before dispatch so reentrant polling cannot deliver or dispose
+        // the same BCL task twice.
+        internal static bool TryTakeCompleted<TTask>(ref TTask pending, out TTask completed) where TTask : BclTask
+        {
+            completed = Volatile.Read(ref pending);
+            return completed != null && completed.IsCompleted &&
+                   Interlocked.CompareExchange(ref pending, null, completed) == completed;
+        }
 
-		public ThreadingTask(Func<System.Threading.Tasks.Task> taskCreator)
-		{
-			creater = taskCreator ?? throw new ArgumentNullException(nameof(taskCreator));
-			this.init = initImpl;
-			this.update = updateImpl;
-		}
+        internal static void Notify(BclTask completed, DataTask receiver, Action success)
+        {
+            try
+            {
+                if (completed.IsCanceled)
+                    receiver.reject(new OperationCanceledException("Task was canceled."));
+                else if (completed.IsFaulted)
+                    receiver.reject(completed.Exception.InnerException ?? completed.Exception);
+                else
+                    success();
+            }
+            catch (Exception error)
+            {
+                // The outcome is already committed. An observer's exception is
+                // diagnostic information, not a second failure of the operation.
+                Debug.LogException(error);
+            }
+            finally
+            {
+                completed.Dispose();
+            }
+        }
+    }
 
-		private void initImpl()
-		{
-			Debug.LogWarning("init!!!");
-			threading = creater();
-		}
+    public class ThreadingTask<T> : DataTask<T>
+    {
+        private Task<T> threading;
 
-
-		private void updateImpl(float deltaTime)
-		{
-			if (threading == null) return;
-
-			if (threading.IsCompletedSuccessfully)
-			{
-				this.resolve();
-				disposeTask();
-			}
-			else if (threading.IsCanceled)
-			{
-				Debug.LogError("Task was canceled.");
-				this.reject(new OperationCanceledException("Task was canceled."));
-				disposeTask();
-			}
-			else if (threading.IsFaulted)
-			{
-				Debug.LogError("Task faulted.");
-				this.reject(threading.Exception?.InnerException ?? threading.Exception);
-				disposeTask();
-			}
-		}
-
-		private void disposeTask()
-		{
-			threading?.Dispose();
-			threading = null;
-		}
-	}
-	public class ThreadingTask<T> : DataTask<T>
-	{
-
-
-
-		private Func<System.Threading.Tasks.Task<T>> creater { get; set; }
-		private System.Threading.Tasks.Task<T> threading { get; set; }
-
-
-		public ThreadingTask(Func<Task<T>> taskCreator)
-		{
-			creater = taskCreator ?? throw new ArgumentNullException(nameof(taskCreator));
-			this.init = initImpl;
-			this.update = updateImpl;
-		}
-
-
-
-		private void initImpl()
-		{
-			threading = creater();
-
-		}
-
-
-		private void updateImpl(float deltaTime)
-		{
-
-			if (threading == null) return;
-
-			if (threading.IsCompletedSuccessfully)
-			{
-				try
-				{
-					var result = threading.Result; // 如果 Task 成功，访问 Result 不会抛出异常
-					this.resolve(result);
-				}
-				catch (Exception ex)
-				{
-					this.reject(ex);
-				}
-				finally
-				{
-					disposeTask();
-				}
-			}
-			else if (threading.IsCanceled)
-			{
-				this.reject(new OperationCanceledException("Task was canceled."));
-				disposeTask();
-			}
-			else if (threading.IsFaulted)
-			{
-				this.reject(threading.Exception?.InnerException ?? threading.Exception);
-				disposeTask();
-			}
-
-		}
-		private void disposeTask()
-		{
-			threading?.Dispose();
-			threading = null;
-		}
-	}
-
+        public ThreadingTask(Func<Task<T>> taskCreator)
+        {
+            if (taskCreator == null) throw new ArgumentNullException(nameof(taskCreator));
+            init = () => threading = taskCreator();
+            update = _ =>
+            {
+                if (ThreadingTask.TryTakeCompleted(ref threading, out var completed))
+                    ThreadingTask.Notify(completed, this, () => resolve(completed.Result));
+            };
+        }
+    }
 }

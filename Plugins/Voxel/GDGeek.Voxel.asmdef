@@ -1,0 +1,8 @@
+{
+    "name": "GDGeek.Voxel",
+    "references": [
+        "GUID:a95371a226504aafbb544d33291a4944"
+    ],
+    "autoReferenced": true,
+    "overrideReferences": true
+}

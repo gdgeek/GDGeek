@@ -41,6 +41,8 @@ namespace GDGeek
         public string lastStateName { get; private set; } = null;
         private Dictionary<string, StateBase> states_ = new Dictionary<string, StateBase>();
         private List<StateBase> currState_ = new List<StateBase>();
+        private readonly Queue<(string target, FSMEvent evt)> pending_ = new Queue<(string, FSMEvent)>();
+        private bool dispatching_;
         private bool debug_ = false;
 
 
@@ -128,6 +130,37 @@ namespace GDGeek
 
 
         public void translation(string name)
+            => Enqueue(name, null);
+
+        // Complete the current event and its transition before handling anything
+        // posted by an action, over() or start(). The outer call still drains
+        // synchronously, including during init and same-state restarts.
+        private void Enqueue(string target, FSMEvent evt)
+        {
+            pending_.Enqueue((target, evt));
+            if (dispatching_) return;
+
+            dispatching_ = true;
+            try
+            {
+                while (pending_.Count != 0)
+                {
+                    var next = pending_.Dequeue();
+                    if (next.evt != null)
+                        Dispatch(next.evt);
+                    else
+                        Transition(next.target);
+                }
+            }
+            finally
+            {
+                // A throwing callback must not leak stale work into the next post.
+                pending_.Clear();
+                dispatching_ = false;
+            }
+        }
+
+        private void Transition(string name)
         {
 
             if (!this.states_.ContainsKey(name))//if no target return!
@@ -301,6 +334,9 @@ namespace GDGeek
         
 
         private void postEvent(FSMEvent evt)
+            => Enqueue(null, evt);
+
+        private void Dispatch(FSMEvent evt)
         {
            
 
@@ -315,7 +351,7 @@ namespace GDGeek
                 if (!string.IsNullOrEmpty(stateName))
                 {
                   
-                    this.translation(stateName);
+                    Transition(stateName);
                     break;
                 }
             }

@@ -1,7 +1,8 @@
 {
     "name": "GDGeek.Editor",
     "references": [
-        "GDGeek.Runtime"
+        "GDGeek.Runtime",
+        "GDGeek.Voxel"
     ],
     "includePlatforms": [
         "Editor"

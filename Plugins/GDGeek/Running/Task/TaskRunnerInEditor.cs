@@ -27,82 +27,58 @@ THE SOFTWARE.
 -----------------------------------------------------------------------------
 */
 
-
-using UnityEngine;
-using System.Collections;
-using System.Collections.Generic;
-using System.Threading;
-using System;
-
-
 #if UNITY_EDITOR
+using System;
 using UnityEditor;
+using UnityEngine;
 
+namespace GDGeek
+{
+    [ExecuteInEditMode]
+    public class TaskRunnerInEditor : MonoBehaviour, ITaskRunner
+    {
+        private readonly Filter filter_ = new Filter();
+        private readonly TaskQueue queue = new TaskQueue();
+        private bool running_;
+        private DateTime time_;
 
-namespace GDGeek{
-	[ExecuteInEditMode]
-	public class TaskRunnerInEditor : MonoBehaviour, ITaskRunner {
-		private Filter filter_ = new Filter();
-		private List<Task> tasks_ = new List<Task>();
-		private List<Task> shutdown_ = new List<Task>();
+        public static TaskRunner Create(GameObject obj)
+        {
+            var runner = obj.GetComponent<TaskRunner>();
+            return runner != null ? runner : obj.AddComponent<TaskRunner>();
+        }
 
-		public static TaskRunner Create(GameObject obj){
-			TaskRunner runner = obj.GetComponent<TaskRunner>();
-			if(runner == null){
-				runner = obj.AddComponent<TaskRunner>();
-			}
-			return runner;
-		}
+        public void update(float d) => queue.Tick(d);
 
+        public void addTask(Task task)
+        {
+            queue.Add(task);
+            if (running_) return;
+            running_ = true;
+            EditorApplication.update += editorUpdate;
+            time_ = DateTime.UtcNow;
+            editorUpdate();
+        }
 
-		public void update(float d){
+        public void editorUpdate()
+        {
+            var now = DateTime.UtcNow;
+            update(filter_.interval((float)(now - time_).TotalSeconds));
+            time_ = now;
+            if (queue.IsEmpty) StopUpdating();
+        }
 
-			var tasks = new List<Task>();
-			for (int i = 0; i < this.shutdown_.Count; ++i) {
-				this.shutdown_ [i].shutdown ();
-			}
-			this.shutdown_.Clear ();
-			for(var i=0; i< this.tasks_.Count; ++i){
-				Task task = this.tasks_[i] as Task;
-				task.update(d);
-				if(!task.isOver()){
-					tasks.Add(task);
-				}else{
-					shutdown_.Add (task);
-				}
-			}
-			this.tasks_ = tasks;
-		}
+        private void StopUpdating()
+        {
+            EditorApplication.update -= editorUpdate;
+            running_ = false;
+        }
 
-
-		private bool running_ = false;
-		private DateTime time_;
-		private float all_ = 0;
-		public void addTask(Task task){
-			task.init();
-			this.tasks_.Add(task);
-			if (!running_) {
-				running_ = true;
-				EditorApplication.update += editorUpdate;
-				time_ = DateTime.UtcNow;
-				editorUpdate ();
-				all_ = 0f;
-			}
-		}
-
-		public void editorUpdate() { 
-			DateTime time = DateTime.UtcNow;
-			TimeSpan ts = time - time_;
-			//ts.
-			float d = filter_.interval((float)(ts.Ticks)/10000000f);
-			all_ += d;
-			this.update (d);
-			time_ = time;
-			if (this.tasks_.Count == 0 && this.shutdown_.Count == 0) {
-				EditorApplication.update -= editorUpdate;
-				running_ = false;
-			}
-		}
-	}
+        private void OnDestroy()
+        {
+            StopUpdating();
+            queue.Clear();
+        }
+    }
 }
 #endif

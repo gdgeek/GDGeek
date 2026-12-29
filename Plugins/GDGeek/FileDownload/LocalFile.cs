@@ -71,18 +71,28 @@ namespace GDGeek.FileDownload
             return false;
         }
 
-        public bool exists(string fileName, string md5)
-        {
-            if (_usingLocalFile && existsStreamingAssets(fileName) && BuildFileMd5(getStreamingAssetsPath(fileName)) == md5)
-            {
-                return true;
-            }
-            else if (existsPersistentData(fileName) && BuildFileMd5(getPersistentDataPath(fileName)) == md5)
-            {
-                return true;
-            }
+        public bool exists(string fileName, string md5) => VerifiedPath(fileName, md5) != null;
 
-            return false;
+        // Return the path actually verified. A stale bundled copy must not shadow a valid download.
+        internal string VerifiedPath(string fileName, string md5)
+        {
+            if (string.IsNullOrEmpty(md5)) return null;
+            if (_usingLocalFile && existsStreamingAssets(fileName) &&
+                string.Equals(BuildFileMd5(getStreamingAssetsPath(fileName)), md5, StringComparison.OrdinalIgnoreCase))
+                return getStreamingAssetsPath(fileName);
+            if (existsPersistentData(fileName) &&
+                string.Equals(BuildFileMd5(getPersistentDataPath(fileName)), md5, StringComparison.OrdinalIgnoreCase))
+                return getPersistentDataPath(fileName);
+            return null;
+        }
+
+        internal static bool MatchesChecksum(byte[] data, string checksum)
+        {
+            // Some older descriptors omit the hash or carry a non-MD5 version token.
+            if (checksum == null || checksum.Length != 32 || !Array.TrueForAll(checksum.ToCharArray(), Uri.IsHexDigit))
+                return true;
+            using (var md5 = MD5.Create())
+                return string.Equals(FormatMD5(md5.ComputeHash(data)), checksum, StringComparison.OrdinalIgnoreCase);
         }
 
         private static string FormatMD5(Byte[] data)
@@ -95,7 +105,7 @@ namespace GDGeek.FileDownload
             {
                 using (var fileStream = System.IO.File.OpenRead(path))//!!!!!!!!!
                 {
-                    var md5 = MD5.Create();
+                    using var md5 = MD5.Create();
                     var fileMD5Bytes = md5.ComputeHash(fileStream);//计算指定Stream 对象的哈希值                                     
                     String filemd5 = FormatMD5(fileMD5Bytes);
                     return filemd5;

@@ -17,5 +17,5 @@
 
 - `includePlatforms` 为 `Editor`。
 - 当前验证的编译配置为 `Editor`。
-- 显式程序集引用包括 `GDGeek.Runtime`。
+- 显式程序集引用包括 `GDGeek.Runtime` 和 `GDGeek.Voxel`。
 - [程序集定义](GDGeek.Editor.asmdef)

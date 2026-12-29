@@ -1,0 +1,7 @@
+{
+    "name": "GDGeek.Tests.Tasks",
+    "references": ["GDGeek.Runtime"],
+    "includePlatforms": ["Editor"],
+    "autoReferenced": false,
+    "optionalUnityReferences": ["TestAssemblies"]
+}

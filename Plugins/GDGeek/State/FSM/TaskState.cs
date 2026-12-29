@@ -27,86 +27,56 @@ THE SOFTWARE.
 -----------------------------------------------------------------------------
 */
 
-using UnityEngine;
-using System.Collections;
 using System;
 
 namespace GDGeek
 {
+    public class TaskState : State
+    {
+        protected static int index_ = 0;
 
+        private static void Bind(State state, Func<Task> creater, FSM fsm, Func<FSMEvent, string> nextState)
+        {
+            string over = "over" + index_++;
+            Task current = null;
+            int generation = 0;
+            state.onStart += () =>
+            {
+                int entry = ++generation;
+                current = creater();
+                current.pushBack(() =>
+                {
+                    // The runner can deliver shutdown after an exit or a restart.
+                    if (entry == generation)
+                        fsm.post(over);
+                }).run();
+            };
+            state.onOver += () =>
+            {
+                ++generation;
+                if (current != null)
+                    current.isOver = () => true;
+                current = null;
+            };
+            state.addAction(over, nextState);
+        }
 
-	public class TaskState : State
-	{
+        public TaskState(Func<Task> creater, FSM fsm, string nextState)
+            : this(creater, fsm, _ => nextState) { }
 
-		protected static int index_ = 0;
+        public TaskState(Func<Task> creater, FSM fsm, Func<FSMEvent, string> nextState)
+        {
+            Bind(this, creater, fsm, nextState);
+        }
 
-		private void init(Func<Task> creater, FSM fsm, Func<FSMEvent, string> nextState)
-		{
-			string over = "over" + index_.ToString();
+        public static State Create(Func<Task> creater, FSM fsm, Func<FSMEvent, string> nextState)
+        {
+            var state = new State();
+            Bind(state, creater, fsm, nextState);
+            return state;
+        }
 
-			index_++;
-
-			Task task = null;
-			this.onStart += () =>
-			{
-
-				task = creater();
-				task.pushBack(() =>
-				{
-					fsm.post(over);
-				}).run();
-			};
-			this.onOver += () => { task.isOver = () => true; };
-
-			this.addAction(over, nextState);
-		}
-
-		public TaskState(Func<Task> creater, FSM fsm, string nextState)
-		{
-			init(creater, fsm, delegate (FSMEvent evt)
-			{
-				return nextState;
-			});
-		}
-
-
-		public TaskState(Func<Task> creater, FSM fsm, Func<FSMEvent, string> nextState)
-		{
-			init(creater, fsm, nextState);
-		}
-
-
-		static public State Create(Func<Task> creater, FSM fsm, Func<FSMEvent, string> nextState)
-		{
-			string over = "over" + index_.ToString();
-
-			index_++;
-			State state = new State();
-			Task task = null;
-			state.onStart += () =>
-			{
-
-				task = creater();
-				task.pushBack(() =>
-				{
-					fsm.post(over);
-				}).run();
-			};
-
-			state.onOver += () => { task.isOver = () => true; };
-
-			state.addAction(over, nextState);
-			return state;
-		}
-
-		static public State Create(Func<Task> creater, FSM fsm, string nextState)
-		{
-			return Create(creater, fsm, delegate
-			{
-				return nextState;
-			});
-		}
-
-
-	}
+        public static State Create(Func<Task> creater, FSM fsm, string nextState)
+            => Create(creater, fsm, _ => nextState);
+    }
 }

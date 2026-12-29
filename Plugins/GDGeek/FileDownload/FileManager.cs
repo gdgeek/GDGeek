@@ -78,79 +78,38 @@ namespace GDGeek.FileDownload
         }
 
         private DataTask<Stream> loadImpl(FileData data, bool cache)
-        {
+            => new ThreadingTask<Stream>(() => LoadAsync(data, cache));
 
-            
-            DataTask<Stream> ret = new DataTask<Stream>();
-            if(cache)
+        private async System.Threading.Tasks.Task<Stream> LoadAsync(FileData data, bool cache)
+        {
+            var local = LocalFile.Instance;
+            if (cache)
             {
-                if (hasCache(data))
-                {
-                    ret.pushFront(() =>
-                    {
-                        ThreadingTask<Stream> task = new ThreadingTask<Stream>((() => _readFromCache(data)));
-                        task.pushBack(() =>
-                        {
-                            ret.resolve(task.data);
-                        }).run();
-                        
-                    });
-                }
+                var path = local.VerifiedPath(data.key, data.md5);
+                if (path != null) return File.OpenRead(path);
+            }
+
+            // A failed download must reject the queued DataTask before touching the cache.
+            var stream = await _readFromWeb(data);
+            try
+            {
+                if (cache)
+                    await _writeToCache(local, data.key, stream);
                 else
-                {
-                    
-                    ret.pushFront(() =>
-                    {
-                        TaskList tl = new TaskList();
-                        ThreadingTask<Stream> read = new ThreadingTask<Stream>((() => _readFromWeb(data)));
-                   
-                        tl.push(read);
-                        
-                        Task write = new ThreadingTask(() => _writeToCache(data.key, read.data));
-                        tl.push(write);
-                  
-                        tl.pushBack(() =>
-                        {
-                            ret.resolve(read.data);
-                        }).run();
-                       
-                    });
-                    
-                }
-
-                
-              
-            }
-            else
-            {  
-                ret.pushFront(() =>
-                {
                     cacheDelete(data);
-                    ThreadingTask<Stream> task = new ThreadingTask<Stream>((() => _readFromWeb(data)));
-                    task.pushBack(() =>
-                    {
-                        ret.resolve(task.data);
-                    }).run();
-                        
-                });
-              
             }
-            return ret;
-          
-        }
-
-
-        
-        private   System.Threading.Tasks.Task<Stream>  _readFromCache(FileData data)
-        {
-           
-             return  System.Threading.Tasks.Task.Run(async () =>
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
             {
-                return await System.Threading.Tasks.Task.FromResult((Stream)LocalFile.Instance.read(data.key));
-            });
-          
+                // The online result is still usable when the cache is read-only or full.
+                Debug.LogWarning("Unable to cache download: " + error.Message);
+            }
+            finally
+            {
+                stream.Position = 0;
+            }
+            return stream;
         }
- 
+
         public bool hasCache(FileData data)
             => LocalFile.Instance.exists(data.key, data.md5);
 /*
@@ -181,42 +140,40 @@ namespace GDGeek.FileDownload
 */
   
 
-        private  System.Threading.Tasks.Task _writeToCache(string fileName, Stream stream)
+        private static async System.Threading.Tasks.Task _writeToCache(LocalFile local, string key, Stream stream)
         {
-            return System.Threading.Tasks.Task.Run(async () =>
+            using (var output = local.write(key))
             {
-                stream.Position = 0;
-                byte[] data = new byte[stream.Length];
-                await stream.ReadAsync(data, 0, data.Length);
-                var o = LocalFile.Instance.write(fileName);
-                await o.WriteAsync(data, 0, data.Length);
-
-                await o.FlushAsync();
-                await stream.FlushAsync();
-                o.Close();
-
-            });
-
-
+                output.SetLength(0);
+                await stream.CopyToAsync(output);
+            }
         }
-        
+
         public async System.Threading.Tasks.Task<Stream> _readFromWeb(FileData file)
         {
-            UnityWebRequest request = UnityWebRequest.Get(file.cdn);
-            request.timeout = 300;//设置请求时常为五分钟
-            UnityWebRequestAsyncOperation operation = request.SendWebRequest();
-            while (!operation.isDone)
-           {
-               await System.Threading.Tasks.Task.Yield();
-           }
+            using (var request = UnityWebRequest.Get(file.cdn))
+            {
+                request.timeout = 300;
+                var operation = request.SendWebRequest();
+                while (!operation.isDone)
+                    await System.Threading.Tasks.Task.Yield();
 
-           
-            return (Stream)(new MemoryStream(request.downloadHandler.data));
+                return OpenResponse(request.result, request.responseCode,
+                    request.result == UnityWebRequest.Result.Success ? request.downloadHandler?.data : null,
+                    file.md5);
+            }
         }
 
-
-
+        private static Stream OpenResponse(UnityWebRequest.Result result, long status, byte[] bytes, string md5)
+        {
+            // Local file requests can succeed with a zero HTTP response code.
+            if (result != UnityWebRequest.Result.Success || (status != 0 && (status < 200 || status >= 300)))
+                throw new IOException($"Download failed ({result}, HTTP {status}).");
+            if (bytes == null || bytes.Length == 0)
+                throw new InvalidDataException("Download was empty.");
+            if (!LocalFile.MatchesChecksum(bytes, md5))
+                throw new InvalidDataException("Downloaded file checksum mismatch.");
+            return new MemoryStream(bytes);
+        }
     }
-
-       
 }
