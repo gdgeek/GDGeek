@@ -17,6 +17,13 @@ namespace GDGeek.FileDownload
         
         public string cdn => ReplaceUrlPart(url);
         public bool isEmpty => string.IsNullOrEmpty(url);
+
+        // Bind the request to one catalog entry even if the caller changes it
+        // while a download is queued or the cache is being verified.
+        public FileData Snapshot() => new FileData
+        {
+            key = this.key, type = this.type, url = this.url, md5 = this.md5
+        };
         
         static string ReplaceUrlPart(string url)
         {

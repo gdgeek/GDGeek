@@ -7,7 +7,7 @@ using UnityEngine;
 
 namespace GDGeek.FileDownload
 {
-    public class LocalFile : GDGeek.Singleton<LocalFile>
+    public partial class LocalFile : GDGeek.Singleton<LocalFile>
     {
         [SerializeField]
 
@@ -86,10 +86,10 @@ namespace GDGeek.FileDownload
             return null;
         }
 
-        internal static bool MatchesChecksum(byte[] data, string checksum)
+        public static bool MatchesChecksum(byte[] data, string checksum)
         {
             // Some older descriptors omit the hash or carry a non-MD5 version token.
-            if (checksum == null || checksum.Length != 32 || !Array.TrueForAll(checksum.ToCharArray(), Uri.IsHexDigit))
+            if (!IsMd5(checksum))
                 return true;
             using (var md5 = MD5.Create())
                 return string.Equals(FormatMD5(md5.ComputeHash(data)), checksum, StringComparison.OrdinalIgnoreCase);

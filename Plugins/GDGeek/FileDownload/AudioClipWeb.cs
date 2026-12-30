@@ -1,33 +1,36 @@
-﻿using GDGeek;
-using System.Collections;
+using System;
+using System.IO;
 using UnityEngine;
 using UnityEngine.Networking;
 
-using GDGeek.FileDownload;
 namespace GDGeek.FileDownload
 {
-    public class AudioClipWeb : ArchiveWeb<AudioClip, AudioType>
+    public class AudioClipWeb : ArchiveWeb<AudioClip, AudioType>, IDisposable
     {
+        private UnityWebRequest request;
 
-        private UnityWebRequest web_ = null;
-       
-
-        private UnityWebRequestAsyncOperation operation_ = null;
         public override void get(string url, AudioType type = AudioType.WAV)
         {
-            web_ = UnityWebRequestMultimedia.GetAudioClip(url, type);
-           
-            operation_ = web_.SendWebRequest();
-         
-
+            request = UnityWebRequestMultimedia.GetAudioClip(url, type);
+            request.timeout = 300;
+            request.SendWebRequest();
         }
 
-        public override bool done => operation_.isDone;
-        public override AudioClip data =>DownloadHandlerAudioClip.GetContent(web_);
-       
+        public override bool done => request.isDone;
 
-        
+        public override AudioClip data
+        {
+            get
+            {
+                if (request.result != UnityWebRequest.Result.Success)
+                    throw new IOException($"Audio download failed ({request.result}, HTTP {request.responseCode}).");
+                var clip = DownloadHandlerAudioClip.GetContent(request);
+                if (!clip || clip.loadState == AudioDataLoadState.Failed)
+                    throw new InvalidDataException("Could not decode downloaded audio.");
+                return clip;
+            }
+        }
+
+        public void Dispose() => request?.Dispose();
     }
-   
 }
-
