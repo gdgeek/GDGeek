@@ -13,6 +13,29 @@ namespace GDGeek.FileDownload
         // Resource files are shared by all accounts. The full remote key and the
         // local representation identify a slot, independently of the project.
         private static readonly object PublicationGate = new object();
+
+        public static string PersistentRoot => instance_?.persistentDataPath ?? Application.persistentDataPath;
+
+        // Upper layers may have offline references from before version retention was
+        // introduced. Run their migration on the worker before the first replacement,
+        // including writes made by a menu thumbnail before any scene is requested.
+        public static event Action<LocalFile, string> BeforeFirstReplacement;
+        private readonly object migrationGate = new object();
+        private bool migrated;
+
+        private void PrepareReplacement(Slot slot)
+        {
+            if (!File.Exists(slot.Manifest)) return;
+            lock (migrationGate)
+            {
+                if (migrated) return;
+                var migrate = BeforeFirstReplacement;
+                if (migrate == null) return;
+                migrate(this, persistentDataPath);
+                migrated = true;
+            }
+        }
+
         // Schema 1 copied the catalog digest without checking the downloaded
         // bytes of re-encoded media. Keep readable generations for safe replacement.
         private const int VerifiedMediaSchema = 2;
@@ -26,6 +49,7 @@ namespace GDGeek.FileDownload
             public string localMd5;
             public long size;
             public string generation;
+            public bool textureFormatChecked;
         }
 
         private sealed class Slot
@@ -39,11 +63,25 @@ namespace GDGeek.FileDownload
             internal string LegacyExclusion => Prefix + "." + Source + ".skip-legacy";
             internal string Payload(string generation) => Prefix + "." + generation + Extension;
 
+            // Owner names and untrusted receipt fields never become path components.
+            internal string Owners(string version) => Prefix + "." + Digest(version) + ".owners";
+            internal string Marker(string owner) => Path.Combine(Owners(Version), Digest(owner) + ".pin");
+            internal string History(string version) => Path.Combine(Owners(version), "receipt.json");
+
+            internal bool IsRetained(string version)
+            {
+                if (string.IsNullOrEmpty(version)) return false;
+                string directory = Owners(version);
+                if (!Directory.Exists(directory)) return false;
+                using var pins = Directory.EnumerateFiles(directory, "*.pin").GetEnumerator();
+                return pins.MoveNext();
+            }
+
             internal Slot(string root, FileData file, string representation)
             {
                 Raw = representation == "raw";
                 string key = Digest(representation + "\n" + file.key);
-                Prefix = Path.Combine(root, "Cache", "verified-v1", key.Substring(0, 2), key);
+                Prefix = root == null ? key : Path.Combine(root, "Cache", "verified-v1", key.Substring(0, 2), key);
                 // VideoPlayer needs the extension. Never let a remote key select a directory.
                 string ext = Path.GetExtension(file.key);
                 Extension = Raw && ext.Length > 1 && ext.Length <= 12 &&
@@ -55,16 +93,42 @@ namespace GDGeek.FileDownload
                     ? "tag:" + file.md5 : "url:" + file.url);
             }
 
+            // Recovery tokens contain only digests and the safe payload extension.
+            // Rebuild the absolute path here, never use a path from a journal.
+            internal Slot(string root, string token)
+            {
+                var parts = token.Split('.');
+                if (parts.Length != 3 || parts[0].Length != 64 ||
+                    (parts[1].Length != 32 && parts[1].Length != 64) ||
+                    !Array.TrueForAll(parts[0].ToCharArray(), Uri.IsHexDigit) ||
+                    !Array.TrueForAll(parts[1].ToCharArray(), Uri.IsHexDigit) ||
+                    parts[2].Length < 1 || parts[2].Length > 11 ||
+                    !Array.TrueForAll(parts[2].ToCharArray(), char.IsLetterOrDigit))
+                    throw new InvalidDataException("Invalid offline resource reference.");
+                Prefix = Path.Combine(root, "Cache", "verified-v1", parts[0].Substring(0, 2), parts[0]);
+                Extension = "." + parts[2];
+                Version = parts[1];
+                Source = IsMd5(Version) ? Version : "";
+            }
+
             private static string Digest(string value)
             {
                 using var sha = SHA256.Create();
                 return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(value))).Replace("-", "");
             }
 
-            internal Receipt Read()
+            internal Receipt Find()
             {
-                if (!File.Exists(Manifest)) return null;
-                using var input = File.OpenRead(Manifest);
+                var current = Read(Manifest);
+                if (Matches(current)) return current;
+                var retained = Read(History(Version));
+                return Matches(retained) && IsRetained(Version) ? retained : null;
+            }
+
+            internal static Receipt Read(string path)
+            {
+                if (!File.Exists(path)) return null;
+                using var input = File.OpenRead(path);
                 if (input.Length == 0 || input.Length > 4096) return null;
                 using var reader = new StreamReader(input);
                 Receipt receipt;
@@ -104,8 +168,8 @@ namespace GDGeek.FileDownload
                 Receipt receipt;
                 lock (PublicationGate)
                 {
-                    receipt = slot.Read();
-                    if (slot.Matches(receipt))
+                    receipt = slot.Find();
+                    if (receipt != null)
                         input = OpenPayload(slot.Payload(receipt.generation));
                 }
 
@@ -119,14 +183,12 @@ namespace GDGeek.FileDownload
 
                 // Pre-upgrade and bundled files have no local baseline. They are
                 // only usable when their original bytes can be verified directly.
-                if (slot.Source.Length == 0 || representation == "audio") return null;
-                string name = Path.GetFileName(file.key);
-                if (_usingLocalFile && !string.IsNullOrEmpty(streamingAssetsPath))
+                foreach (var path in OriginalPaths(file.key, representation, slot))
                 {
-                    var bundled = OpenOriginal(getStreamingAssetsPath(name), slot.Source);
-                    if (bundled != null) return bundled;
+                    var original = OpenOriginal(path, slot.Source);
+                    if (original != null) return original;
                 }
-                return OpenLegacy(file.key, slot);
+                return null;
             }
             catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
                                           error is ArgumentException || error is NotSupportedException)
@@ -136,17 +198,19 @@ namespace GDGeek.FileDownload
             finally { input?.Dispose(); }
         }
 
-        private FileStream OpenLegacy(string key, Slot slot)
+        private IEnumerable<string> OriginalPaths(string key, string representation, Slot slot, bool bundled = true)
         {
-            if (File.Exists(slot.LegacyExclusion)) return null;
+            if (slot.Source.Length == 0 || representation == "audio") yield break;
+            if (bundled && _usingLocalFile && !string.IsNullOrEmpty(streamingAssetsPath))
+                yield return getStreamingAssetsPath(Path.GetFileName(key));
+            if (File.Exists(slot.LegacyExclusion)) yield break;
             // Legacy videos used the relative key, models only the basename.
             if (slot.Raw && key.Contains("/") && !key.Contains(@"\") &&
                 !Path.IsPathRooted(key) && !Array.Exists(key.Split('/'), segment => segment == ".."))
             {
-                var video = OpenOriginal(Path.Combine(persistentDataPath, "Cache", key), slot.Source);
-                if (video != null) return video;
+                yield return Path.Combine(persistentDataPath, "Cache", key);
             }
-            return OpenOriginal(getPersistentDataPath(key), slot.Source);
+            yield return getPersistentDataPath(key);
         }
 
         private static FileStream OpenPayload(string path)
@@ -172,23 +236,199 @@ namespace GDGeek.FileDownload
             return (stream as FileStream)?.Name;
         }
 
+        // Earlier JPEG encodes may have discarded alpha. Only migrate a
+        // re-encoded JPEG from a receipt predating source format detection.
+        internal bool IsUncheckedJpeg(FileData file, Stream input)
+        {
+            if (!(input is FileStream stored) || string.IsNullOrWhiteSpace(file?.key)) return false;
+            bool jpeg = input.ReadByte() == 0xff && input.ReadByte() == 0xd8 && input.ReadByte() == 0xff;
+            input.Position = 0;
+            if (!jpeg) return false;
+            var slot = new Slot(persistentDataPath, file, "texture");
+            lock (PublicationGate)
+            {
+                var receipt = slot.Find();
+                return receipt != null && !receipt.textureFormatChecked &&
+                    receipt.localMd5 != receipt.sourceMd5 && slot.Payload(receipt.generation) == stored.Name;
+            }
+        }
+
+        public static string ResourceVersionId(FileData file, string representation)
+        {
+            if (string.IsNullOrWhiteSpace(file?.key)) return null;
+            var slot = new Slot(null, file, representation);
+            return slot.Prefix + "." + slot.Version + slot.Extension;
+        }
+
+        // A menu hint only. Actual playback, preloading and retention still verify the bytes.
+        public bool HasResourceFile(FileData file, string representation)
+        {
+            if (string.IsNullOrWhiteSpace(file?.key) || string.IsNullOrEmpty(persistentDataPath)) return false;
+            try
+            {
+                var slot = new Slot(persistentDataPath, file, representation);
+                lock (PublicationGate)
+                {
+                    var receipt = slot.Find();
+                    if (receipt != null)
+                    {
+                        var payload = new FileInfo(slot.Payload(receipt.generation));
+                        if (payload.Exists) return payload.Length == receipt.size;
+                    }
+                    foreach (var path in OriginalPaths(file.key, representation, slot))
+                    {
+                        var original = new FileInfo(path);
+                        if (original.Exists && original.Length > 0) return true;
+                    }
+                    return false;
+                }
+            }
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
+                                          error is ArgumentException || error is NotSupportedException)
+            {
+                return false;
+            }
+        }
+
+        // A published scene keeps one marker per version. Different accounts sharing the
+        // same content retain the same immutable generation, even across process restarts.
+        public bool RetainResource(FileData file, string representation, string owner)
+            => RetainResourceForOwners(file, representation, new[] { owner });
+
+        public bool RetainResourceForOwners(FileData file, string representation, IEnumerable<string> owners)
+        {
+            if (owners == null) return false;
+            var requested = new List<string>(owners);
+            if (requested.Count == 0 || requested.Exists(string.IsNullOrWhiteSpace)) return false;
+            // Hash outside the publication lock and then confirm that the exact file is
+            // still addressable. A concurrent replacement must never pin the wrong version.
+            using var input = OpenVerifiedResource(file, representation) as FileStream;
+            if (input == null) return false;
+            var slot = new Slot(persistentDataPath, file, representation);
+            lock (PublicationGate)
+            {
+                var receipt = slot.Find();
+                if (receipt == null || Path.GetFullPath(slot.Payload(receipt.generation)) != input.Name)
+                {
+                    // A bundled or pre-upgrade original is never removed by slot publication.
+                    foreach (var path in OriginalPaths(file.key, representation, slot))
+                        if (Path.GetFullPath(path) == input.Name && File.Exists(path)) return true;
+                    return false;
+                }
+                AddOwners(slot, requested);
+                return true;
+            }
+        }
+
+        // Migration only. Old scenes can keep the generations they already reference
+        // without hashing an entire device's offline library at startup. New scene
+        // commits must use RetainResourceForOwners, which also verifies the content.
+        public void PreserveExistingResource(FileData file, string representation, string owner)
+        {
+            if (string.IsNullOrWhiteSpace(owner) || string.IsNullOrWhiteSpace(file?.key) ||
+                string.IsNullOrEmpty(persistentDataPath)) return;
+            var slot = new Slot(persistentDataPath, file, representation);
+            lock (PublicationGate)
+            {
+                var receipt = slot.Find();
+                if (receipt == null) return;
+                var payload = new FileInfo(slot.Payload(receipt.generation));
+                if (payload.Exists && payload.Length == receipt.size)
+                    AddOwners(slot, new[] { owner });
+            }
+        }
+
+        private static void AddOwners(Slot slot, IEnumerable<string> requested)
+        {
+            var added = new List<string>();
+            try
+            {
+                foreach (string owner in requested)
+                {
+                    string marker = slot.Marker(owner);
+                    if (File.Exists(marker)) continue;
+                    if (added.Count == 0) Directory.CreateDirectory(slot.Owners(slot.Version));
+                    File.WriteAllBytes(marker, Array.Empty<byte>());
+                    added.Add(marker);
+                }
+            }
+            catch
+            {
+                foreach (string marker in added) TryDelete(marker);
+                throw;
+            }
+        }
+
+        public void ReleaseResource(FileData file, string representation, string owner)
+        {
+            if (string.IsNullOrWhiteSpace(owner) || string.IsNullOrWhiteSpace(file?.key) ||
+                string.IsNullOrEmpty(persistentDataPath)) return;
+            Release(new Slot(persistentDataPath, file, representation), owner);
+        }
+
+        public void ReleaseResourceVersion(string versionId, string owner)
+        {
+            if (string.IsNullOrEmpty(versionId) || string.IsNullOrEmpty(owner) ||
+                string.IsNullOrEmpty(persistentDataPath)) return;
+            Release(new Slot(persistentDataPath, versionId), owner);
+        }
+
+        private static void Release(Slot slot, string owner)
+        {
+            lock (PublicationGate)
+            {
+                string marker = slot.Marker(owner);
+                if (!File.Exists(marker)) return;
+                File.Delete(marker);
+                if (slot.IsRetained(slot.Version)) return;
+                RemoveHistory(slot, Slot.Read(slot.Manifest));
+                Directory.Delete(slot.Owners(slot.Version));
+            }
+        }
+
+        // History only contains the receipt. The original payload stays in place so
+        // existing media players and readers keep their exact paths and checksums.
+        private static void RemoveHistory(Slot slot, Receipt current)
+        {
+            string path = slot.History(slot.Version);
+            if (!File.Exists(path)) return;
+            var retained = Slot.Read(path);
+            File.Delete(path);
+            if (slot.Matches(retained) && current?.generation != retained.generation)
+                RetirePayload(slot.Payload(retained.generation));
+        }
+
+        private static void Publish(string temporary, string destination)
+        {
+            if (File.Exists(destination)) File.Replace(temporary, destination, null);
+            else File.Move(temporary, destination);
+        }
+
         public System.Threading.Tasks.Task<string> StoreResourceAsync(FileData file, string representation,
             Func<Stream, AsyncTask> write)
             => StoreResourceAsync(file, representation, null, write);
 
-        public async System.Threading.Tasks.Task<string> StoreResourceAsync(FileData file, string representation,
+        public System.Threading.Tasks.Task<string> StoreResourceAsync(FileData file, string representation,
             string downloadedMd5, Func<Stream, AsyncTask> write)
+            => StoreResourceAsync(file, representation, downloadedMd5, write, false);
+
+        internal async System.Threading.Tasks.Task<string> StoreResourceAsync(FileData file, string representation,
+            string downloadedMd5, Func<Stream, AsyncTask> write, bool textureFormatChecked,
+            System.Threading.CancellationToken? preview = null)
         {
             if (string.IsNullOrWhiteSpace(file?.key) || string.IsNullOrEmpty(persistentDataPath))
                 throw new ArgumentException("A resource key and a cache directory are required.");
             var slot = new Slot(persistentDataPath, file, representation);
+            // A preview may populate an empty slot only. The second check
+            // under the publication lock handles concurrent required writes.
+            if (preview.HasValue && (preview.Value.IsCancellationRequested || File.Exists(slot.Manifest))) return null;
             bool verifyMedia = !slot.Raw && slot.Source.Length != 0;
             if (verifyMedia && !string.Equals(downloadedMd5, slot.Source, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Missing or incorrect media source checksum.");
             var receipt = new Receipt
             {
                 schema = verifyMedia ? VerifiedMediaSchema : 1, sourceMd5 = slot.Source, version = slot.Version,
-                generation = Guid.NewGuid().ToString("N")
+                textureFormatChecked = textureFormatChecked, generation = Guid.NewGuid().ToString("N")
             };
             string payload = slot.Payload(receipt.generation);
             string temporary = payload + ".tmp";
@@ -209,6 +449,7 @@ namespace GDGeek.FileDownload
                         receipt.localMd5 = FileHash(output);
                         if (!slot.Matches(receipt))
                             throw new InvalidDataException("Downloaded resource checksum mismatch.");
+                        PrepareReplacement(slot);
                     });
                 }
 
@@ -218,11 +459,26 @@ namespace GDGeek.FileDownload
                 File.WriteAllText(temporary, json);
                 lock (PublicationGate)
                 {
-                    var old = slot.Read();
-                    if (File.Exists(slot.Manifest)) File.Replace(temporary, slot.Manifest, null);
-                    else File.Move(temporary, slot.Manifest);
+                    if (preview.HasValue && (preview.Value.IsCancellationRequested || File.Exists(slot.Manifest))) return null;
+                    var old = Slot.Read(slot.Manifest);
+                    bool keepOld = old != null && old.version != slot.Version && slot.IsRetained(old.version);
+                    if (keepOld)
+                    {
+                        // Write history first. Disk exhaustion must leave the old head readable.
+                        string history = slot.History(old.version);
+                        string staged = history + ".tmp";
+                        try
+                        {
+                            File.Copy(slot.Manifest, staged, true);
+                            Publish(staged, history);
+                        }
+                        finally { TryDelete(staged); }
+                    }
+                    Publish(temporary, slot.Manifest);
                     published = true;
-                    if (old != null) RetirePayload(slot.Payload(old.generation));
+                    if (old != null && !keepOld) RetirePayload(slot.Payload(old.generation));
+                    // Repairs supersede a damaged historical generation but keep its owners.
+                    RemoveHistory(slot, receipt);
                 }
                 return payload;
             }
@@ -244,16 +500,19 @@ namespace GDGeek.FileDownload
             // this verified version, without deleting shared or bundled bytes.
             if (slot.Source.Length != 0 && representation != "audio")
             {
-                using var legacy = OpenLegacy(file.key, slot);
-                if (legacy != null)
+                foreach (var path in OriginalPaths(file.key, representation, slot, false))
                 {
+                    using var legacy = OpenOriginal(path, slot.Source);
+                    if (legacy == null) continue;
                     Directory.CreateDirectory(Path.GetDirectoryName(slot.Prefix));
                     File.WriteAllBytes(slot.LegacyExclusion, Array.Empty<byte>());
+                    break;
                 }
             }
             lock (PublicationGate)
             {
-                var current = slot.Read();
+                var current = Slot.Read(slot.Manifest);
+                RemoveHistory(slot, current);
                 if (!slot.Matches(current)) return;
                 File.Delete(slot.Manifest);
                 RetirePayload(slot.Payload(current.generation));

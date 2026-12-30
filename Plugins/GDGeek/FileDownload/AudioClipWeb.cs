@@ -24,7 +24,7 @@ namespace GDGeek.FileDownload
             get
             {
                 if (request.result != UnityWebRequest.Result.Success)
-                    throw new IOException($"Audio download failed ({request.result}, HTTP {request.responseCode}).");
+                    throw new ResourceHttpException(request.responseCode, $"Audio download failed ({request.result}, HTTP {request.responseCode}).");
                 var clip = DownloadHandlerAudioClip.GetContent(request);
                 if (!clip || clip.loadState == AudioDataLoadState.Failed)
                     throw new InvalidDataException("Could not decode downloaded audio.");

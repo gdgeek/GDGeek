@@ -104,7 +104,11 @@ namespace GDGeek.FileDownload
         {
             // Local file requests can succeed with a zero HTTP response code.
             if (result != UnityWebRequest.Result.Success || (status != 0 && (status < 200 || status >= 300)))
-                throw new IOException($"Download failed ({result}, HTTP {status}).");
+            {
+                string message = $"Download failed ({result}, HTTP {status}).";
+                if (ResourceHttpException.NeedsNewUrl(status)) throw new ResourceHttpException(status, message);
+                throw new IOException(message);
+            }
             if (bytes == null || bytes.Length == 0)
                 throw new InvalidDataException("Download was empty.");
             if (!LocalFile.MatchesChecksum(bytes, md5))

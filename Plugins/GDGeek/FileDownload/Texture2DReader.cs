@@ -7,8 +7,10 @@ namespace GDGeek.FileDownload
 {
     public class Texture2DReader : ArchiveReader<Texture2D, string>
     {
-        public override bool can(bool cache, string context)
-            => cache && (context == "image/jpeg" || context == "image/png" || context == "image/tga");
+        internal static bool Supports(string context)
+            => context == "image/jpeg" || context == "image/png" || context == "image/tga";
+
+        public override bool can(bool cache, string context) => cache && Supports(context);
 
         public override BclTask objectToStream(Stream stream, Texture2D texture, string context)
         {
