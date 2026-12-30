@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Collections.Generic;
 using System.Threading;
 using UnityEngine;
 using BclTask = System.Threading.Tasks.Task;
@@ -60,6 +61,28 @@ namespace GDGeek.FileDownload
             error is ArgumentException || error is InvalidOperationException || error is NotSupportedException ||
             error is UnityException || error is OverflowException;
 
+        // Keep only positive decode results for old media, never the texture
+        // itself. A different digest or decoder needs a new check, even if the
+        // key, source hash or URL is unchanged. Modern archives skip this step.
+        private readonly HashSet<(string, CONTEXT)> decodedLegacy = new();
+
+        private async System.Threading.Tasks.Task<ARCHIVE> ReadCachedAsync(
+            Stream input, string uncheckedDigest, CONTEXT context, bool preloadOnly)
+        {
+            if (preloadOnly && (uncheckedDigest == null || decodedLegacy.Contains((uncheckedDigest, context))))
+                return default;
+
+            var decoded = await reader.streamToObject(input, context);
+            if (uncheckedDigest != null)
+            {
+                if (decodedLegacy.Count >= 512) decodedLegacy.Clear();
+                decodedLegacy.Add((uncheckedDigest, context));
+            }
+            if (!preloadOnly) return decoded;
+            Release(decoded);
+            return default;
+        }
+
         private async System.Threading.Tasks.Task<ARCHIVE> LoadAsync(
             FileData file, LocalFile local, CONTEXT context, Use use,
             CancellationToken cancellation = default)
@@ -72,14 +95,14 @@ namespace GDGeek.FileDownload
             bool refreshFormat = false;
             if (local)
             {
-                using var input = await BclTask.Run(() => local.OpenVerifiedResource(file, representation));
+                var cached = await BclTask.Run(() => local.OpenVerifiedArchive(file, representation));
+                using var input = cached.input;
                 cancellation.ThrowIfCancellationRequested();
                 if (input != null && use != Use.Preview)
                     refreshFormat = NeedsFormatCheck(file, context, local, input, use == Use.Online);
                 if (input != null && !refreshFormat)
                 {
-                    if (preloadOnly) return default;
-                    try { return await reader.streamToObject(input, context); }
+                    try { return await ReadCachedAsync(input, cached.uncheckedTextureMd5, context, preloadOnly); }
                     catch (Exception error) when (CacheError(error))
                     {
                         Debug.LogWarning("Unable to decode cached media: " + error.Message);
@@ -95,9 +118,10 @@ namespace GDGeek.FileDownload
             {
                 // If an upgrade cannot reach the source, the last verified
                 // copy remains usable. Do not mark it as repaired.
-                using var previous = await BclTask.Run(() => local.OpenVerifiedResource(file, representation));
+                var cached = await BclTask.Run(() => local.OpenVerifiedArchive(file, representation));
+                using var previous = cached.input;
                 if (previous == null) throw;
-                return preloadOnly ? default : await reader.streamToObject(previous, context);
+                return await ReadCachedAsync(previous, cached.uncheckedTextureMd5, context, preloadOnly);
             }
             try
             {

@@ -159,8 +159,13 @@ namespace GDGeek.FileDownload
         // Return the exact stream checked, even if another writer publishes a new
         // version before decoding starts. Never open a second, unverified copy.
         public Stream OpenVerifiedResource(FileData file, string representation = "raw")
+            => OpenVerifiedArchive(file, representation).input;
+
+        // Return the local digest of an unproven texture together with the exact
+        // stream we hashed. A newer receipt for the same key must not vouch for it.
+        internal (Stream input, string uncheckedTextureMd5) OpenVerifiedArchive(FileData file, string representation)
         {
-            if (string.IsNullOrWhiteSpace(file?.key) || string.IsNullOrEmpty(persistentDataPath)) return null;
+            if (string.IsNullOrWhiteSpace(file?.key) || string.IsNullOrEmpty(persistentDataPath)) return default;
             FileStream input = null;
             try
             {
@@ -175,10 +180,11 @@ namespace GDGeek.FileDownload
 
                 if (input != null)
                 {
-                    if (input.Length != receipt.size || FileHash(input) != receipt.localMd5) return null;
+                    if (input.Length != receipt.size || FileHash(input) != receipt.localMd5) return default;
                     var verified = input;
                     input = null;
-                    return verified;
+                    return (verified, representation == "texture" && !receipt.textureFormatChecked
+                        ? receipt.localMd5 : null);
                 }
 
                 // Pre-upgrade and bundled files have no local baseline. They are
@@ -186,14 +192,14 @@ namespace GDGeek.FileDownload
                 foreach (var path in OriginalPaths(file.key, representation, slot))
                 {
                     var original = OpenOriginal(path, slot.Source);
-                    if (original != null) return original;
+                    if (original != null) return (original, representation == "texture" ? slot.Source : null);
                 }
-                return null;
+                return default;
             }
             catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
                                           error is ArgumentException || error is NotSupportedException)
             {
-                return null;
+                return default;
             }
             finally { input?.Dispose(); }
         }
