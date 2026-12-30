@@ -12,11 +12,18 @@ namespace GDGeek.FileDownload
         public DataTask<Stream> load(FileData data, bool cache = true)
         {
             var file = data.Snapshot();
-            // Bypassing the cache must not evict a copy used by another consumer.
-            return new ThreadingTask<Stream>(() => cache && !string.IsNullOrWhiteSpace(file.key)
-                ? ResourceQueue.ForKey("raw", file.key, () => LoadCachedAsync(file))
-                : DownloadAsync(file));
+            return new ThreadingTask<Stream>(() => LoadSnapshotAsync(file, cache));
         }
+
+        // Awaitable importers can outlive a scene's GDGeek task runner.
+        public static Task<Stream> LoadAsync(FileData data)
+            => LoadSnapshotAsync(data.Snapshot(), true);
+
+        private static Task<Stream> LoadSnapshotAsync(FileData file, bool cache)
+            // Bypassing the cache must not evict a copy used by another consumer.
+            => cache && !string.IsNullOrWhiteSpace(file.key)
+                ? ResourceQueue.ForKey("raw", file.key, () => LoadCachedAsync(file))
+                : DownloadAsync(file);
 
         private static async Task<Stream> LoadCachedAsync(FileData data)
         {
@@ -44,12 +51,19 @@ namespace GDGeek.FileDownload
 
         // VideoPlayer needs a real verified file path, not an in-memory stream.
         // Publish in the same raw representation as the model and preload paths.
-        public static async Task<string> LoadPathAsync(FileData data)
+        public static Task<string> LoadPathAsync(FileData data)
+            => WithCachedPathAsync(data, path => path);
+
+        public static Task<LocalFile.PlaybackFile> AcquirePlaybackAsync(FileData data)
+            => WithCachedPathAsync(data, path => new LocalFile.PlaybackFile(path));
+
+        private static async Task<T> WithCachedPathAsync<T>(FileData data, Func<string, T> acquire)
         {
             var file = data.Snapshot();
             if (string.IsNullOrWhiteSpace(file.key))
                 throw new InvalidDataException("A resource key is required for file playback.");
-            return await ResourceQueue.ForKey("raw", file.key, () => LoadCachedPathAsync(file));
+            // Pin a player's generation before the next same-key writer can run.
+            return await ResourceQueue.ForKey("raw", file.key, async () => acquire(await LoadCachedPathAsync(file)));
         }
 
         private static async Task<string> LoadCachedPathAsync(FileData file)

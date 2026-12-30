@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -12,6 +13,9 @@ namespace GDGeek.FileDownload
         // Resource files are shared by all accounts. The full remote key and the
         // local representation identify a slot, independently of the project.
         private static readonly object PublicationGate = new object();
+        // Schema 1 copied the catalog digest without checking the downloaded
+        // bytes of re-encoded media. Keep readable generations for safe replacement.
+        private const int VerifiedMediaSchema = 2;
 
         [Serializable]
         private sealed class Receipt
@@ -32,6 +36,7 @@ namespace GDGeek.FileDownload
             internal readonly string Version;
             internal readonly bool Raw;
             internal string Manifest => Prefix + ".json";
+            internal string LegacyExclusion => Prefix + "." + Source + ".skip-legacy";
             internal string Payload(string generation) => Prefix + "." + generation + Extension;
 
             internal Slot(string root, FileData file, string representation)
@@ -65,17 +70,17 @@ namespace GDGeek.FileDownload
                 Receipt receipt;
                 try { receipt = JsonUtility.FromJson<Receipt>(reader.ReadToEnd()); }
                 catch (ArgumentException) { return null; }
-                if (receipt == null || receipt.schema != 1 || receipt.size <= 0 ||
+                if (receipt == null || (receipt.schema != 1 && receipt.schema != VerifiedMediaSchema) || receipt.size <= 0 ||
                     !IsMd5(receipt.localMd5) || !Guid.TryParseExact(receipt.generation, "N", out _)) return null;
                 return receipt;
             }
 
             internal bool Matches(Receipt receipt) => receipt != null &&
                 receipt.sourceMd5 == Source && receipt.version == Version &&
-                (!Raw || Source.Length == 0 || Source == receipt.localMd5);
+                (Source.Length == 0 || Source == receipt.localMd5 || (!Raw && receipt.schema == VerifiedMediaSchema));
         }
 
-        private static bool IsMd5(string value) =>
+        internal static bool IsMd5(string value) =>
             value != null && value.Length == 32 && Array.TrueForAll(value.ToCharArray(), Uri.IsHexDigit);
 
         private static string FileHash(Stream input)
@@ -121,16 +126,7 @@ namespace GDGeek.FileDownload
                     var bundled = OpenOriginal(getStreamingAssetsPath(name), slot.Source);
                     if (bundled != null) return bundled;
                 }
-                // Older video downloads used the complete relative key, while
-                // model downloads used just its basename. Read either only after
-                // checking the original bytes. Never follow a parent segment.
-                if (slot.Raw && file.key.Contains("/") && !file.key.Contains(@"\") &&
-                    !Path.IsPathRooted(file.key) && !Array.Exists(file.key.Split('/'), segment => segment == ".."))
-                {
-                    var video = OpenOriginal(Path.Combine(persistentDataPath, "Cache", file.key), slot.Source);
-                    if (video != null) return video;
-                }
-                return OpenOriginal(getPersistentDataPath(name), slot.Source);
+                return OpenLegacy(file.key, slot);
             }
             catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
                                           error is ArgumentException || error is NotSupportedException)
@@ -138,6 +134,19 @@ namespace GDGeek.FileDownload
                 return null;
             }
             finally { input?.Dispose(); }
+        }
+
+        private FileStream OpenLegacy(string key, Slot slot)
+        {
+            if (File.Exists(slot.LegacyExclusion)) return null;
+            // Legacy videos used the relative key, models only the basename.
+            if (slot.Raw && key.Contains("/") && !key.Contains(@"\") &&
+                !Path.IsPathRooted(key) && !Array.Exists(key.Split('/'), segment => segment == ".."))
+            {
+                var video = OpenOriginal(Path.Combine(persistentDataPath, "Cache", key), slot.Source);
+                if (video != null) return video;
+            }
+            return OpenOriginal(getPersistentDataPath(key), slot.Source);
         }
 
         private static FileStream OpenPayload(string path)
@@ -163,15 +172,22 @@ namespace GDGeek.FileDownload
             return (stream as FileStream)?.Name;
         }
 
-        public async System.Threading.Tasks.Task<string> StoreResourceAsync(FileData file, string representation,
+        public System.Threading.Tasks.Task<string> StoreResourceAsync(FileData file, string representation,
             Func<Stream, AsyncTask> write)
+            => StoreResourceAsync(file, representation, null, write);
+
+        public async System.Threading.Tasks.Task<string> StoreResourceAsync(FileData file, string representation,
+            string downloadedMd5, Func<Stream, AsyncTask> write)
         {
             if (string.IsNullOrWhiteSpace(file?.key) || string.IsNullOrEmpty(persistentDataPath))
                 throw new ArgumentException("A resource key and a cache directory are required.");
             var slot = new Slot(persistentDataPath, file, representation);
+            bool verifyMedia = !slot.Raw && slot.Source.Length != 0;
+            if (verifyMedia && !string.Equals(downloadedMd5, slot.Source, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Missing or incorrect media source checksum.");
             var receipt = new Receipt
             {
-                schema = 1, sourceMd5 = slot.Source, version = slot.Version,
+                schema = verifyMedia ? VerifiedMediaSchema : 1, sourceMd5 = slot.Source, version = slot.Version,
                 generation = Guid.NewGuid().ToString("N")
             };
             string payload = slot.Payload(receipt.generation);
@@ -206,7 +222,7 @@ namespace GDGeek.FileDownload
                     if (File.Exists(slot.Manifest)) File.Replace(temporary, slot.Manifest, null);
                     else File.Move(temporary, slot.Manifest);
                     published = true;
-                    if (old != null) TryDelete(slot.Payload(old.generation));
+                    if (old != null) RetirePayload(slot.Payload(old.generation));
                 }
                 return payload;
             }
@@ -224,13 +240,72 @@ namespace GDGeek.FileDownload
         {
             if (string.IsNullOrWhiteSpace(file?.key) || string.IsNullOrEmpty(persistentDataPath)) return;
             var slot = new Slot(persistentDataPath, file, representation);
+            // A pre-upgrade file can serve several full keys. Suppress only
+            // this verified version, without deleting shared or bundled bytes.
+            if (slot.Source.Length != 0 && representation != "audio")
+            {
+                using var legacy = OpenLegacy(file.key, slot);
+                if (legacy != null)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(slot.Prefix));
+                    File.WriteAllBytes(slot.LegacyExclusion, Array.Empty<byte>());
+                }
+            }
             lock (PublicationGate)
             {
                 var current = slot.Read();
                 if (!slot.Matches(current)) return;
                 File.Delete(slot.Manifest);
-                TryDelete(slot.Payload(current.generation));
+                RetirePayload(slot.Payload(current.generation));
             }
+        }
+
+        private sealed class PlaybackUsers
+        {
+            internal int Count;
+            internal bool Retired;
+        }
+
+        private static readonly Dictionary<string, PlaybackUsers> Playing = new();
+
+        // VideoPlayer can reopen its URL after a pause or a delayed Prepare.
+        // A published generation is immutable until its last player lets go.
+        public sealed class PlaybackFile : IDisposable
+        {
+            public string Path { get; }
+            private bool released;
+
+            internal PlaybackFile(string path)
+            {
+                Path = path;
+                lock (PublicationGate)
+                {
+                    if (!File.Exists(path)) throw new FileNotFoundException("Video cache entry no longer exists.", path);
+                    if (!Playing.TryGetValue(path, out var users))
+                        Playing.Add(path, users = new PlaybackUsers());
+                    users.Count++;
+                }
+            }
+
+            public void Dispose()
+            {
+                lock (PublicationGate)
+                {
+                    if (released) return;
+                    released = true;
+                    var users = Playing[Path];
+                    if (--users.Count != 0) return;
+                    Playing.Remove(Path);
+                    if (users.Retired) TryDelete(Path);
+                }
+            }
+        }
+
+        // Called under PublicationGate when replacing or explicitly deleting a record.
+        private static void RetirePayload(string path)
+        {
+            if (Playing.TryGetValue(path, out var users)) users.Retired = true;
+            else TryDelete(path);
         }
 
         private static void TryDelete(string path)

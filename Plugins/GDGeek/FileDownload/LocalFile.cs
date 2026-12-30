@@ -91,8 +91,13 @@ namespace GDGeek.FileDownload
             // Some older descriptors omit the hash or carry a non-MD5 version token.
             if (!IsMd5(checksum))
                 return true;
-            using (var md5 = MD5.Create())
-                return string.Equals(FormatMD5(md5.ComputeHash(data)), checksum, StringComparison.OrdinalIgnoreCase);
+            return string.Equals(ComputeMd5(data), checksum, StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static string ComputeMd5(byte[] data)
+        {
+            using var md5 = MD5.Create();
+            return FormatMD5(md5.ComputeHash(data));
         }
 
         private static string FormatMD5(Byte[] data)

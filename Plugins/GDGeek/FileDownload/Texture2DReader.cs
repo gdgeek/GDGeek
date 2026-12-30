@@ -32,7 +32,8 @@ namespace GDGeek.FileDownload
             byte[] data = reader.ReadBytes((int)size);
             if (data.Length != size) throw new InvalidDataException("Truncated cached image.");
 
-            var texture = new Texture2D(2, 2, TextureFormat.RGBA32, -1, true);
+            // These are display images, matching UnityWebRequestTexture.GetTexture.
+            var texture = new Texture2D(2, 2, TextureFormat.RGBA32, -1, linear: false);
             try
             {
                 if (context == "image/tga") LoadTga(texture, data);

@@ -17,6 +17,7 @@ namespace GDGeek.FileDownload
         }
 
         public override bool done => request.isDone;
+        protected internal override byte[] SourceBytes => request.downloadHandler.data;
 
         public override AudioClip data
         {

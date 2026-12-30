@@ -60,12 +60,12 @@ namespace GDGeek.FileDownload
                 }
             }
 
-            var archive = await _readFromWeb(file, context);
+            var (archive, sourceMd5) = await DownloadAsync(file, context);
             try
             {
                 if (local)
                 {
-                    await local.StoreResourceAsync(file, representation,
+                    await local.StoreResourceAsync(file, representation, sourceMd5,
                         output => reader.objectToStream(output, archive, context));
                 }
             }
@@ -78,25 +78,54 @@ namespace GDGeek.FileDownload
             }
             finally
             {
-                if (preloadOnly && archive is UnityEngine.Object temporary && temporary)
-                {
-                    if (Application.isPlaying) Destroy(temporary);
-                    else DestroyImmediate(temporary);
-                }
+                if (preloadOnly) Release(archive);
             }
             return preloadOnly ? default : archive;
         }
 
         public async System.Threading.Tasks.Task<ARCHIVE> _readFromWeb(FileData file, CONTEXT context)
+            => (await DownloadAsync(file.Snapshot(), context)).archive;
+
+        private static void Release(ARCHIVE archive)
         {
-            var web = new WEB();
+            if (archive is UnityEngine.Object temporary && temporary)
+            {
+                if (Application.isPlaying) Destroy(temporary);
+                else DestroyImmediate(temporary);
+            }
+        }
+
+        private static async System.Threading.Tasks.Task<(ARCHIVE archive, string sourceMd5)> DownloadAsync(
+            FileData file, CONTEXT context)
+        {
+            ARCHIVE archive = default;
             try
             {
-                web.get(file.cdn, context);
-                while (!web.done) await BclTask.Yield();
-                return web.data;
+                byte[] bytes;
+                var web = new WEB();
+                using (web as IDisposable)
+                {
+                    web.get(file.cdn, context);
+                    while (!web.done) await BclTask.Yield();
+                    archive = web.data;
+                    if (!LocalFile.IsMd5(file.md5)) return (archive, null);
+
+                    // Copy from this request on Unity's thread and release its
+                    // native buffer before hashing the managed bytes on a worker.
+                    bytes = web.SourceBytes;
+                }
+                if (bytes == null || bytes.Length == 0)
+                    throw new InvalidDataException("Missing media source bytes.");
+                string digest = await BclTask.Run(() => LocalFile.ComputeMd5(bytes));
+                if (!string.Equals(digest, file.md5, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Downloaded media checksum mismatch.");
+                return (archive, digest);
             }
-            finally { (web as IDisposable)?.Dispose(); }
+            catch
+            {
+                Release(archive);
+                throw;
+            }
         }
     }
 }
