@@ -29,12 +29,15 @@ namespace GDGeek.FileDownload
         protected override bool NeedsFormatCheck(FileData file, string format, LocalFile local,
             System.IO.Stream input, bool online)
         {
-            // Do not redownload every correctly labelled JPEG on upgrade. A
-            // corrected PNG type or an ambiguous JPEG selection is suspect.
+            // Only online scene preparation can renew an expired URL. A local
+            // preload or display still has to verify and decode the old file.
+            if (!online) return false;
+
+            // A corrected PNG type or an ambiguous JPEG selection is suspect.
             string mime = file.type?.Split(';')[0].Trim().ToLowerInvariant();
             bool inferredJpeg = format == "image/jpeg" && (string.IsNullOrEmpty(mime) ||
                 mime == "application/octet-stream" || mime == "binary/octet-stream");
-            return (format == "image/png" || (online && inferredJpeg)) && local.IsUncheckedJpeg(file, input);
+            return (format == "image/png" || inferredJpeg) && local.IsUncheckedJpeg(file, input);
         }
 
         public static Texture2DManager Singleton

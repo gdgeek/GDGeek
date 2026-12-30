@@ -38,7 +38,9 @@ namespace GDGeek.FileDownload
             var texture = new Texture2D(2, 2, TextureFormat.RGBA32, -1, linear: false);
             try
             {
-                if (context == "image/tga") LoadTga(texture, data);
+                // Different scenes can describe the same verified file with different
+                // MIME types. Decode the actual payload, including older shared files.
+                if (IsTrueColorTga(data)) LoadTga(texture, data);
                 else if (!texture.LoadImage(data)) throw new InvalidDataException("Invalid cached image.");
                 return BclTask.FromResult(texture);
             }
@@ -52,12 +54,11 @@ namespace GDGeek.FileDownload
 
         // LoadImage does not guarantee TGA support. Decode only the true-colour
         // layouts emitted by EncodeToTGA (BGR/BGRA, plain or run-length encoded).
+        private static bool IsTrueColorTga(byte[] data) => data.Length >= 18 && data[1] == 0 &&
+            (data[2] == 2 || data[2] == 10) && (data[16] == 24 || data[16] == 32);
+
         private static void LoadTga(Texture2D texture, byte[] data)
         {
-            if (data.Length < 18 || data[1] != 0 || (data[2] != 2 && data[2] != 10) ||
-                (data[16] != 24 && data[16] != 32))
-                throw new InvalidDataException("Invalid cached TGA header.");
-
             int width = data[12] | data[13] << 8;
             int height = data[14] | data[15] << 8;
             int offset = 18 + data[0];
